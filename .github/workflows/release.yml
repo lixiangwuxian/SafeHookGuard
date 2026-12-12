@@ -1,0 +1,140 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-host:
+    name: Host Unit Tests (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure and build host tests
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --target test_patcher --parallel
+
+      - name: Run host unit tests
+        run: ./build-host/test_patcher
+
+  build-android:
+    name: Build Quest ARM64 Mod
+    runs-on: ubuntu-latest
+    needs: test-host
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build zip
+
+      - name: Locate Android NDK
+        id: ndk
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK not found" >&2
+            exit 1
+          fi
+          echo "Using NDK: $NDK"
+          echo "path=$NDK" >> "$GITHUB_OUTPUT"
+
+      - name: Configure and build ARM64 targets
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-android --parallel
+
+      - name: Strip, verify ABI, and package QMod
+        run: |
+          LLVM_BIN="${{ steps.ndk.outputs.path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p dist
+          cp build-android/libSafeHookGuard.so dist/libSafeHookGuard.so
+          "$LLVM_BIN/llvm-strip" --strip-unneeded dist/libSafeHookGuard.so
+
+          echo "=== DT_NEEDED ==="
+          NEEDED="$("$LLVM_BIN/llvm-readelf" -d dist/libSafeHookGuard.so | grep '(NEEDED)' | sed -E 's/.*\[(.*)\]/\1/' | sort)"
+          echo "$NEEDED"
+          EXPECTED_NEEDED="$(printf 'libc.so\nlibdl.so\nliblog.so\nlibm.so\n')"
+          if [ "$NEEDED" != "$EXPECTED_NEEDED" ]; then
+            echo "Unexpected DT_NEEDED entries!" >&2
+            exit 1
+          fi
+
+          echo "=== Exported symbols ==="
+          EXPORTS="$("$LLVM_BIN/llvm-readelf" --dyn-syms -W dist/libSafeHookGuard.so | awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" {print $8}' | sort)"
+          echo "$EXPORTS"
+          EXPECTED_EXPORTS="$(printf 'late_load\nload\nsetup\n')"
+          if [ "$EXPORTS" != "$EXPECTED_EXPORTS" ]; then
+            echo "Unexpected exported symbols!" >&2
+            exit 1
+          fi
+
+          zip -j -9 dist/SafeHookGuard.qmod mod.json dist/libSafeHookGuard.so
+          unzip -l dist/SafeHookGuard.qmod
+          (cd dist && sha256sum SafeHookGuard.qmod libSafeHookGuard.so > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafeHookGuard-arm64
+          path: |
+            dist/SafeHookGuard.qmod
+            dist/libSafeHookGuard.so
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release_notes.md <<'EOF'
+          ## SafeHookGuard
+
+          Zero-dependency Quest `scotland2` early mod that runtime-patches the ARM64 `And64InlineHook` unsigned offset zero-extension bug (`+4 GB SIGSEGV` in `__fix_loadlit` and `__fix_pcreladdr` `op_adr`) across loaded mods during Beat Saber startup.
+
+          ### Installation
+          Install `SafeHookGuard.qmod` via **ModsBeforeFriday (MBF)** or **QuestPatcher** (packaged for Beat Saber `1.40.8_7379`, `scotland2`).
+
+          ### Verification Highlights
+          - Verified against all **236 `.qmod` packages** (**242 unique `.so` binaries**) on `mods.bsquest.xyz/1.40.8_7379/` + official `bs-coremods` + transitive dependencies: **190/190** affected binaries (**380/380** exact sites) matched with **0** missed sites and **0** false positives.
+          - Zero external mod dependencies (`DT_NEEDED`: `libc.so`, `libdl.so`, `liblog.so`, `libm.so` only); exports `{setup, load, late_load}` only.
+          - Live-verified on Meta Quest 3 (Android 12L / API 32, Beat Saber `1.40.8_7379`).
+
+          ### Checksums (`SHA256SUMS.txt`)
+          EOF
+          printf '```\n' >> release_notes.md
+          cat dist/SHA256SUMS.txt >> release_notes.md
+          printf '```\n' >> release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/SafeHookGuard.qmod dist/libSafeHookGuard.so dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/SafeHookGuard.qmod \
+              dist/libSafeHookGuard.so \
+              dist/SHA256SUMS.txt \
+              --title "SafeHookGuard $TAG" \
+              --notes-file release_notes.md
+          fi

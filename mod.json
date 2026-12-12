@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Lauriethefish/QuestPatcher.QMod/main/QuestPatcher.QMod/Resources/qmod.schema.json",
+  "_QPVersion": "0.1.1",
+  "name": "SafeHookGuard",
+  "id": "SafeHookGuard",
+  "author": "lixiangwuxian",
+  "version": "1.0.0",
+  "packageId": "com.beatgames.beatsaber",
+  "packageVersion": "1.40.8_7379",
+  "description": "Zero-dependency scotland2 early mod that runtime-patches the And64InlineHook ARM64 unsigned offset zero-extension bug (+4 GB SIGSEGV) across all loaded mods.",
+  "modloader": "Scotland2",
+  "dependencies": [],
+  "modFiles": [
+    "libSafeHookGuard.so"
+  ],
+  "lateModFiles": [],
+  "libraryFiles": [],
+  "fileCopies": []
+}
